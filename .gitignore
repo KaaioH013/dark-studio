@@ -1,0 +1,47 @@
+# dark-studio
+
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Temporary files
+*.part
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Build outputs
+dist/
+.next/
+out/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python virtual env
+.venv/
+venv/
+env/
+
+# Logs
+*.log
+logs/
