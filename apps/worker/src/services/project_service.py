@@ -1,11 +1,14 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from ..models.project import Project
+from ..models.project_pipeline_state import ProjectPipelineState
 
 
 async def create_project(session: AsyncSession, data: dict) -> Project:
     project = Project(**data)
     session.add(project)
+    await session.flush()
+    session.add(ProjectPipelineState(project_id=project.id))
     await session.commit()
     await session.refresh(project)
     return project

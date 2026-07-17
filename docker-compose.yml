@@ -22,6 +22,7 @@ services:
       - ./storage:/app/storage
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/database/dark.db
+      - LLM_PROVIDER=fake
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -45,6 +46,7 @@ services:
       - WORKER_POLL_INTERVAL=5
       - WORKER_LEASE_SECONDS=300
       - WORKER_MAX_ATTEMPTS=3
+      - LLM_PROVIDER=fake
     depends_on:
       migrate:
         condition: service_completed_successfully

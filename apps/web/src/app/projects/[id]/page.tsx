@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import JobProgressPanel from "@/components/JobProgressPanel";
@@ -55,6 +56,20 @@ export default function ProjectDetailPage() {
             {project.topic && (
               <p className="text-gray-600 mt-1">{project.topic}</p>
             )}
+            <nav className="flex justify-center gap-4 mt-4">
+              <Link
+                href={`/projects/${id}/research`}
+                className="text-sm text-blue-600 hover:underline font-medium"
+              >
+                Pesquisa
+              </Link>
+              <Link
+                href={`/projects/${id}/script`}
+                className="text-sm text-blue-600 hover:underline font-medium"
+              >
+                Roteiro
+              </Link>
+            </nav>
           </div>
         )}
 

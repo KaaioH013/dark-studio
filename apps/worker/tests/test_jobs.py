@@ -8,7 +8,7 @@ async def test_create_job(client: AsyncClient):
     pid = proj.json()["id"]
 
     resp = await client.post(f"/api/v1/projects/{pid}/jobs", json={})
-    assert resp.status_code == 200
+    assert resp.status_code == 202
     data = resp.json()
     assert data["status"] == "pending"
     assert data["job_type"] == "test_job"
@@ -22,7 +22,7 @@ async def test_create_job_idempotent(client: AsyncClient):
     pid = proj.json()["id"]
 
     resp1 = await client.post(f"/api/v1/projects/{pid}/jobs", json={})
-    assert resp1.status_code == 200
+    assert resp1.status_code == 202
     key = resp1.json()["idempotency_key"]
     job_id = resp1.json()["id"]
 

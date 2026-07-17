@@ -1,18 +1,29 @@
 import asyncio
 import logging
 import signal
-import time
 from datetime import datetime, timezone
-from sqlalchemy.ext.asyncio import AsyncSession
+
 from ..config import settings
 from ..database import get_engine, get_session_factory
 from ..services import job_service
+from .errors import JobCancelledError, LeaseLostError
 from .handlers import handle_test_job
+from .handlers_extract import handle_extract_research_sources
+from .handlers_research import handle_build_research_pack
+from .handlers_script import handle_generate_script, handle_regenerate_section
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_FILE = "/tmp/dark-studio-worker-heartbeat"
 
 _shutdown_requested = False
+
+JOB_HANDLERS = {
+    "test_job": handle_test_job,
+    "extract_research_sources": handle_extract_research_sources,
+    "build_research_pack": handle_build_research_pack,
+    "generate_script": handle_generate_script,
+    "regenerate_section": handle_regenerate_section,
+}
 
 
 def _update_heartbeat():
@@ -71,14 +82,27 @@ async def run_worker():
             logger.info("Claimed job %s (type=%s, attempt=%s)", job.id, job.job_type, job.attempt)
 
             async with session_factory() as session:
-                if job.job_type == "test_job":
-                    await handle_test_job(session, job)
-                else:
+                handler = JOB_HANDLERS.get(job.job_type)
+                if handler is None:
                     await job_service.fail_job(
                         session, job.id, 999,
                         error_code="UNKNOWN_JOB_TYPE",
                         error_message=f"Unknown job type: {job.job_type}",
                     )
+                else:
+                    try:
+                        await handler(session, job)
+                    except JobCancelledError:
+                        logger.info("Job %s cancelled", job.id)
+                    except LeaseLostError as exc:
+                        logger.warning("Job %s lost lease: %s", job.id, exc)
+                        await job_service.fail_job(
+                            session,
+                            job.id,
+                            999,
+                            error_code="LEASE_LOST",
+                            error_message=str(exc),
+                        )
 
             logger.info("Completed job %s", job.id)
 

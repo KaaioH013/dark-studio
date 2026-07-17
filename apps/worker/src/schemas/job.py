@@ -1,11 +1,20 @@
 from datetime import datetime
+from typing import Any, Literal
+
 from pydantic import BaseModel, ConfigDict
 
 
 class JobCreate(BaseModel):
+    job_type: Literal[
+        "test_job",
+        "extract_research_sources",
+        "build_research_pack",
+        "generate_script",
+        "regenerate_section",
+    ] = "test_job"
     idempotency_key: str | None = None
     correlation_id: str | None = None
-    input_json: dict | None = None
+    input_json: dict[str, Any] | None = None
 
 
 class JobRead(BaseModel):

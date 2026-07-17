@@ -3,10 +3,20 @@ import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from ..models.job import Job
 from ..models.job_event import JobEvent
+
+VALID_JOB_TYPES = frozenset(
+    {
+        "test_job",
+        "extract_research_sources",
+        "build_research_pack",
+        "generate_script",
+        "regenerate_section",
+    }
+)
 
 
 def _generate_idempotency_key(project_id: str, job_type: str, input_json: dict | None) -> str:
@@ -26,11 +36,13 @@ def _now():
 async def create_job(
     session: AsyncSession,
     project_id: str,
+    job_type: str = "test_job",
     idempotency_key: str | None = None,
     correlation_id: str | None = None,
     input_json: dict | None = None,
 ) -> tuple[Job, bool]:
-    job_type = "test_job"
+    if job_type not in VALID_JOB_TYPES:
+        raise ValueError(f"Invalid job_type: {job_type!r}")
 
     if idempotency_key is None:
         idempotency_key = _generate_idempotency_key(project_id, job_type, input_json)
@@ -61,14 +73,115 @@ async def get_job(session: AsyncSession, job_id: str) -> Job | None:
     return result.scalar_one_or_none()
 
 
+async def next_event_sequence(session: AsyncSession, job_id: str) -> int:
+    """Return the next unused job_events.sequence for *job_id* (resume-safe)."""
+    result = await session.execute(
+        select(func.coalesce(func.max(JobEvent.sequence), 0)).where(JobEvent.job_id == job_id)
+    )
+    return int(result.scalar_one()) + 1
+
+
 async def cancel_job(session: AsyncSession, job_id: str) -> Job | None:
     job = await get_job(session, job_id)
     if job is None:
         return None
+
     job.cancel_requested = True
+    if job.status == "pending":
+        job.status = "cancelled"
+        job.completed_at = _now()
+        job.locked_by = None
+        job.locked_at = None
+        job.lease_expires_at = None
+
     await session.commit()
     await session.refresh(job)
     return job
+
+
+async def cancel_running_job(
+    session: AsyncSession,
+    job_id: str,
+    sequence: int,
+    *,
+    label: str = "Cancelado",
+) -> tuple[JobEvent, Job] | None:
+    job = await get_job(session, job_id)
+    if job is None:
+        return None
+
+    now = _now()
+    job.cancel_requested = True
+    job.status = "cancelled"
+    job.completed_at = now
+    job.locked_by = None
+    job.locked_at = None
+    job.lease_expires_at = None
+
+    job_event = JobEvent(
+        job_id=job_id,
+        sequence=sequence,
+        operation="cancelled",
+        label=label,
+        status="cancelled",
+        progress_percent=job.progress_percent,
+        data={"cancel_requested": True},
+    )
+    session.add(job_event)
+    await session.commit()
+    job = await get_job(session, job_id)
+    return job_event, job
+
+
+async def renew_lease(
+    session: AsyncSession,
+    job_id: str,
+    worker_id: str,
+    lease_seconds: int,
+) -> bool:
+    """Extend lease if *worker_id* still owns the job. Returns False if ownership lost."""
+    now = _now()
+    lease_expires = now + timedelta(seconds=lease_seconds)
+    result = await session.execute(
+        update(Job)
+        .where(
+            Job.id == job_id,
+            Job.locked_by == worker_id,
+            Job.status == "running",
+        )
+        .values(lease_expires_at=lease_expires)
+    )
+    await session.commit()
+    return result.rowcount == 1
+
+
+async def assert_lease_owned(
+    session: AsyncSession,
+    job_id: str,
+    worker_id: str,
+) -> bool:
+    """Return True if *worker_id* currently owns a running lease on the job."""
+    job = await get_job(session, job_id)
+    if job is None:
+        return False
+    if job.status != "running":
+        return False
+    if job.locked_by != worker_id:
+        return False
+    if job.lease_expires_at is None:
+        return False
+    return job.lease_expires_at > _now()
+
+
+async def assert_owns_lease(session: AsyncSession, job_id: str, worker_id: str) -> None:
+    """Raise PermissionError if worker does not own the lease."""
+    if not await assert_lease_owned(session, job_id, worker_id):
+        raise PermissionError(f"Worker {worker_id} does not own lease for job {job_id}")
+
+
+async def is_cancel_requested(session: AsyncSession, job_id: str) -> bool:
+    job = await get_job(session, job_id)
+    return bool(job and job.cancel_requested)
 
 
 async def claim_next_job(
@@ -178,6 +291,7 @@ async def complete_job(
     job_id: str,
     sequence: int,
     data: dict | None = None,
+    output_json: dict | None = None,
 ) -> tuple[JobEvent, Job]:
     now = _now()
 
@@ -200,6 +314,8 @@ async def complete_job(
     job.locked_by = None
     job.locked_at = None
     job.lease_expires_at = None
+    if output_json is not None:
+        job.output_json = output_json
 
     await session.commit()
     job = await get_job(session, job_id)
@@ -212,6 +328,7 @@ async def fail_job(
     sequence: int,
     error_code: str,
     error_message: str,
+    output_json: dict | None = None,
 ) -> tuple[JobEvent, Job]:
     now = _now()
 
@@ -234,6 +351,8 @@ async def fail_job(
     job.locked_by = None
     job.locked_at = None
     job.lease_expires_at = None
+    if output_json is not None:
+        job.output_json = output_json
 
     await session.commit()
     job = await get_job(session, job_id)

@@ -10,6 +10,10 @@ dependencies = [
     "alembic>=1.14",
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    "httpx>=0.28",
+    "openai>=1.60",
+    "trafilatura>=2.0",
+    "idna>=3.0",
 ]
 
 [project.optional-dependencies]

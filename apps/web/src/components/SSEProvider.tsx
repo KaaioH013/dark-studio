@@ -5,9 +5,11 @@ import type { JobEventRead, JobRead } from "@/lib/contracts";
 
 interface SSEState {
   events: JobEventRead[];
-  job: JobRead | null;
+  job: Partial<JobRead> | null;
   connected: boolean;
   complete: boolean;
+  terminalStatus: string | null;
+  progressPercent: number;
 }
 
 export function useJobSSE(jobId: string | null): SSEState {
@@ -16,13 +18,16 @@ export function useJobSSE(jobId: string | null): SSEState {
     job: null,
     connected: false,
     complete: false,
+    terminalStatus: null,
+    progressPercent: 0,
   });
   const esRef = useRef<EventSource | null>(null);
-  const eventsRef = useRef<JobEventRead[]>([]);
+  const seenSequences = useRef<Set<number>>(new Set());
 
   const connect = useCallback(() => {
     if (!jobId) return;
 
+    seenSequences.current = new Set();
     const storageKey = `dark-studio-sse-${jobId}`;
     const lastSequence = sessionStorage.getItem(storageKey);
 
@@ -41,14 +46,21 @@ export function useJobSSE(jobId: string | null): SSEState {
     es.addEventListener("progress", (e: MessageEvent) => {
       try {
         const data: JobEventRead = JSON.parse(e.data);
+        if (seenSequences.current.has(data.sequence)) {
+          return;
+        }
+        seenSequences.current.add(data.sequence);
         const lastId = e.lastEventId;
         if (lastId) {
           sessionStorage.setItem(storageKey, lastId);
         }
-        eventsRef.current = [...eventsRef.current, data];
         setState((prev) => ({
           ...prev,
-          events: eventsRef.current,
+          events: [...prev.events, data],
+          progressPercent:
+            data.progress_percent != null
+              ? data.progress_percent
+              : prev.progressPercent,
         }));
       } catch {
         // ignore parse errors
@@ -62,6 +74,7 @@ export function useJobSSE(jobId: string | null): SSEState {
           status: string;
           progress_percent: number;
         };
+        sessionStorage.removeItem(storageKey);
         setState((prev) => ({
           ...prev,
           job: {
@@ -69,8 +82,10 @@ export function useJobSSE(jobId: string | null): SSEState {
             id: data.job_id,
             status: data.status,
             progress_percent: data.progress_percent,
-          } as JobRead,
+          },
           complete: true,
+          terminalStatus: data.status,
+          progressPercent: data.progress_percent ?? prev.progressPercent,
           connected: false,
         }));
       } catch {
@@ -81,7 +96,6 @@ export function useJobSSE(jobId: string | null): SSEState {
 
     es.onerror = () => {
       setState((prev) => ({ ...prev, connected: false }));
-      // EventSource will auto-reconnect with Last-Event-ID
     };
   }, [jobId]);
 
@@ -89,6 +103,7 @@ export function useJobSSE(jobId: string | null): SSEState {
     connect();
     return () => {
       esRef.current?.close();
+      esRef.current = null;
     };
   }, [connect]);
 
