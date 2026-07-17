@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timezone
 from typing import AsyncGenerator
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
@@ -15,7 +15,11 @@ from ..services import job_service
 router = APIRouter(tags=["jobs"])
 
 
-@router.post("/api/v1/projects/{project_id}/jobs", response_model=JobRead)
+def _canonical_json(value: dict | None) -> str:
+    return json.dumps(value or {}, sort_keys=True, separators=(",", ":"))
+
+
+@router.post("/api/v1/projects/{project_id}/jobs")
 async def create_job(
     project_id: str,
     body: JobCreate,
@@ -25,6 +29,7 @@ async def create_job(
         job, is_new = await job_service.create_job(
             session,
             project_id=project_id,
+            job_type=body.job_type,
             idempotency_key=body.idempotency_key,
             correlation_id=body.correlation_id,
             input_json=body.input_json,
@@ -32,7 +37,20 @@ async def create_job(
     except IntegrityError:
         await session.rollback()
         raise HTTPException(status_code=404, detail="Project not found")
-    return job
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    payload = JobRead.model_validate(job).model_dump(mode="json")
+
+    if not is_new:
+        if _canonical_json(job.input_json) != _canonical_json(body.input_json):
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency key conflict: input_json differs from existing job",
+            )
+        return JSONResponse(status_code=200, content=payload)
+
+    return JSONResponse(status_code=202, content=payload)
 
 
 @router.get("/api/v1/jobs/{job_id}", response_model=JobRead)

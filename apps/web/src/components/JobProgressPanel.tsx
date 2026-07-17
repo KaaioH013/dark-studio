@@ -2,23 +2,68 @@
 
 import { useJobSSE } from "./SSEProvider";
 import { getJob } from "@/lib/api";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { JobRead } from "@/lib/contracts";
 
 interface Props {
   jobId: string;
+  onComplete?: (status: string) => void;
 }
 
-export default function JobProgressPanel({ jobId }: Props) {
-  const { events, connected, complete } = useJobSSE(jobId);
+export default function JobProgressPanel({ jobId, onComplete }: Props) {
+  const { events, connected, complete, terminalStatus, progressPercent } =
+    useJobSSE(jobId);
   const [job, setJob] = useState<JobRead | null>(null);
+  const notifiedRef = useRef(false);
 
   useEffect(() => {
-    getJob(jobId).then(setJob).catch(console.error);
+    let cancelled = false;
+    getJob(jobId)
+      .then((data) => {
+        if (!cancelled) setJob(data);
+      })
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+    };
   }, [jobId]);
 
-  const progress = job?.progress_percent ?? 0;
-  const status = job?.status ?? "pending";
+  useEffect(() => {
+    if (!complete || !terminalStatus || notifiedRef.current) return;
+    notifiedRef.current = true;
+    getJob(jobId)
+      .then((fresh) => {
+        setJob(fresh);
+        onComplete?.(fresh.status);
+      })
+      .catch(() => {
+        onComplete?.(terminalStatus);
+      });
+  }, [complete, terminalStatus, jobId, onComplete]);
+
+  const progress =
+    progressPercent ||
+    job?.progress_percent ||
+    events.reduce(
+      (max, ev) =>
+        ev.progress_percent != null && ev.progress_percent > max
+          ? ev.progress_percent
+          : max,
+      0
+    );
+  const status = terminalStatus || job?.status || "pending";
+
+  const banner =
+    status === "completed"
+      ? { cls: "bg-green-50 text-green-700", text: "Job concluido com sucesso!" }
+      : status === "failed"
+        ? {
+            cls: "bg-red-50 text-red-700",
+            text: job?.error_message || "Job falhou.",
+          }
+        : status === "cancelled"
+          ? { cls: "bg-yellow-50 text-yellow-800", text: "Job cancelado." }
+          : null;
 
   return (
     <div className="max-w-lg mx-auto p-6 bg-white rounded-lg border border-gray-200">
@@ -49,10 +94,12 @@ export default function JobProgressPanel({ jobId }: Props) {
             status === "completed"
               ? "bg-green-100 text-green-800"
               : status === "failed"
-              ? "bg-red-100 text-red-800"
-              : status === "running"
-              ? "bg-blue-100 text-blue-800"
-              : "bg-gray-100 text-gray-800"
+                ? "bg-red-100 text-red-800"
+                : status === "cancelled"
+                  ? "bg-yellow-100 text-yellow-800"
+                  : status === "running"
+                    ? "bg-blue-100 text-blue-800"
+                    : "bg-gray-100 text-gray-800"
           }`}
         >
           {status}
@@ -65,13 +112,13 @@ export default function JobProgressPanel({ jobId }: Props) {
         />
       </div>
 
-      {complete && (
-        <div className="mb-4 p-3 bg-green-50 text-green-700 rounded text-sm">
-          Job concluido com sucesso!
+      {complete && banner && (
+        <div className={`mb-4 p-3 rounded text-sm ${banner.cls}`}>
+          {banner.text}
         </div>
       )}
 
-      {job?.error_message && (
+      {job?.error_message && status !== "failed" && (
         <div className="mb-4 p-3 bg-red-50 text-red-700 rounded text-sm">
           {job.error_message}
         </div>

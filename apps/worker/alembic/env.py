@@ -1,4 +1,5 @@
 import asyncio
+import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -11,10 +12,28 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+# Prefer DATABASE_URL from the environment (local + Docker).
+db_url = os.environ.get("DATABASE_URL")
+if db_url:
+    config.set_main_option("sqlalchemy.url", db_url)
+
 from src.models.base import Base
-from src.models.project import Project  # noqa: F401
-from src.models.job import Job  # noqa: F401
-from src.models.job_event import JobEvent  # noqa: F401
+from src.models import (  # noqa: F401
+    Project,
+    Job,
+    JobEvent,
+    ResearchSource,
+    ResearchSourceSnapshot,
+    ResearchSourceChunk,
+    ResearchPack,
+    ResearchClaim,
+    ResearchClaimEvidence,
+    Script,
+    ScriptSection,
+    ScriptSectionClaim,
+    CostEvent,
+    ProjectPipelineState,
+)
 
 target_metadata = Base.metadata
 
