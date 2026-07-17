@@ -173,6 +173,7 @@ async def handle_build_research_pack(session: AsyncSession, job) -> None:
                     response_model=SourceClaimsOutput,
                     related_type="research_source_snapshot",
                     related_id=snapshot.id,
+                    operation_index=index,
                 )
             except BudgetExceededError:
                 await job_service.fail_job(

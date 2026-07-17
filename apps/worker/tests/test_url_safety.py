@@ -74,8 +74,12 @@ async def test_safe_url_fetcher_uses_trust_env_false():
     mock_response.aiter_bytes = _iter_bytes
     mock_response.aclose = AsyncMock()
 
+    mock_stream_cm = MagicMock()
+    mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
+
     mock_client = AsyncMock()
-    mock_client.get = AsyncMock(return_value=mock_response)
+    mock_client.stream = MagicMock(return_value=mock_stream_cm)
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
@@ -91,6 +95,7 @@ async def test_safe_url_fetcher_uses_trust_env_false():
     client_cls.assert_called_once()
     assert client_cls.call_args.kwargs["trust_env"] is False
     assert client_cls.call_args.kwargs["follow_redirects"] is False
+    mock_client.stream.assert_called()
 
 
 def test_validate_rejects_private_ipv4_from_dns(monkeypatch):

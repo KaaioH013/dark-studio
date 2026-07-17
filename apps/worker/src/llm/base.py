@@ -33,4 +33,5 @@ class LLMProvider(Protocol):
         user_content: str,
         response_model: type[T],
         request_metadata: dict | None = None,
+        max_output_tokens: int | None = None,
     ) -> LLMResult[T]: ...

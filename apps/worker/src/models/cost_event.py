@@ -38,4 +38,5 @@ class CostEvent(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     related_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     related_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    result_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now)

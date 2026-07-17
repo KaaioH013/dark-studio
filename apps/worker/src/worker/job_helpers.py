@@ -12,7 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
-from ..llm.base import LLMResult
+from ..llm.base import LLMResult, LLMUsage
+from ..llm.errors import BillableValidationError
 from ..models.cost_event import CostEvent
 from ..models.project import Project
 from ..models.project_pipeline_state import ProjectPipelineState
@@ -75,6 +76,48 @@ def _decimal_cost(value: float | Decimal | None) -> Decimal | None:
     return Decimal(str(value))
 
 
+def _serialize_llm_result(result: LLMResult[T], *, operation_index: int | None) -> dict:
+    payload = {
+        "data": result.data.model_dump(mode="json"),
+        "response_model": result.data.__class__.__name__,
+        "usage": {
+            "input_tokens": result.usage.input_tokens,
+            "output_tokens": result.usage.output_tokens,
+            "cached_input_tokens": result.usage.cached_input_tokens,
+        },
+        "estimated_cost_usd": str(result.estimated_cost_usd),
+        "actual_cost_usd": str(result.actual_cost_usd),
+        "provider": result.provider,
+        "model": result.model,
+        "response_id": result.response_id,
+        "request_metadata": result.request_metadata,
+    }
+    if operation_index is not None:
+        payload["operation_index"] = operation_index
+    return payload
+
+
+def _reconstruct_llm_result(event: CostEvent, response_model: type[T]) -> LLMResult[T]:
+    payload = event.result_json or {}
+    data = response_model.model_validate(payload["data"])
+    usage_payload = payload.get("usage") or {}
+    usage = LLMUsage(
+        input_tokens=int(usage_payload.get("input_tokens") or 0),
+        output_tokens=int(usage_payload.get("output_tokens") or 0),
+        cached_input_tokens=int(usage_payload.get("cached_input_tokens") or 0),
+    )
+    return LLMResult(
+        data=data,
+        usage=usage,
+        estimated_cost_usd=float(payload.get("estimated_cost_usd") or 0),
+        actual_cost_usd=float(payload.get("actual_cost_usd") or 0),
+        provider=str(payload.get("provider") or event.provider),
+        model=str(payload.get("model") or event.model or ""),
+        response_id=payload.get("response_id") or event.provider_request_id,
+        request_metadata=dict(payload.get("request_metadata") or {}),
+    )
+
+
 async def _fail_for_outcome_unknown(
     session: AsyncSession,
     job,
@@ -118,17 +161,26 @@ async def call_llm_budgeted(
     response_model: type[T],
     related_type: str | None = None,
     related_id: str | None = None,
-    estimated_input_tokens: int = 2000,
-    estimated_output_tokens: int = 1000,
+    operation_index: int | None = None,
+    estimated_input_tokens: int | None = None,
+    estimated_output_tokens: int | None = None,
 ) -> LLMResult[T]:
-    """Reserve budget, call the LLM once, and reconcile the reservation."""
-    await cost_service.recover_abandoned_reservations(session)
+    """Reserve budget, call the LLM once, checkpoint the result, and reconcile."""
+    cached = await cost_service.find_completed_llm_result(
+        session,
+        job_id=job.id,
+        operation=operation,
+        related_type=related_type,
+        related_id=related_id,
+        operation_index=operation_index,
+    )
+    if cached is not None:
+        return _reconstruct_llm_result(cached, response_model)
 
     existing_unknown = await session.execute(
         select(CostEvent.id).where(
             CostEvent.job_id == job.id,
             CostEvent.operation == operation,
-            CostEvent.attempt == job.attempt,
             CostEvent.reservation_status == "outcome_unknown",
         )
     )
@@ -139,6 +191,13 @@ async def call_llm_budgeted(
     await ensure_cancel_clear(session, job.id)
     if heartbeat is not None:
         await heartbeat.check_owned()
+
+    if estimated_input_tokens is None:
+        estimated_input_tokens = cost_service.estimate_tokens(system_instructions) + (
+            cost_service.estimate_tokens(user_content)
+        )
+    if estimated_output_tokens is None:
+        estimated_output_tokens = cost_service.max_output_tokens_for_operation(operation)
 
     estimated_cost = cost_service.estimate_cost_usd(
         input_tokens=estimated_input_tokens,
@@ -164,12 +223,12 @@ async def call_llm_budgeted(
             "input_price_per_million": str(settings.llm_input_price_per_million),
             "output_price_per_million": str(settings.llm_output_price_per_million),
             "cached_input_price_per_million": str(settings.llm_cached_input_price_per_million),
+            "estimated_input_tokens": estimated_input_tokens,
+            "max_output_tokens": estimated_output_tokens,
         },
         related_type=related_type,
         related_id=related_id,
     )
-    await session.commit()
-    await session.refresh(reservation)
 
     await ensure_lease(session, job.id)
     if heartbeat is not None:
@@ -189,10 +248,38 @@ async def call_llm_budgeted(
             system_instructions=system_instructions,
             user_content=user_content,
             response_model=response_model,
-            request_metadata={"job_id": job.id, "attempt": job.attempt},
+            request_metadata={
+                "job_id": job.id,
+                "attempt": job.attempt,
+                "max_output_tokens": estimated_output_tokens,
+                "operation_index": operation_index,
+            },
+            max_output_tokens=estimated_output_tokens,
         )
+    except BillableValidationError as exc:
+        # Response was billable but semantically invalid — do not release, do not retry.
+        await cost_service.commit_reservation(
+            session,
+            reservation,
+            actual_cost_usd=_decimal_cost(exc.actual_cost_usd) or estimated_cost,
+            input_tokens=exc.usage.input_tokens if exc.usage else reservation.input_tokens,
+            output_tokens=exc.usage.output_tokens if exc.usage else reservation.output_tokens,
+            cached_input_tokens=(
+                exc.usage.cached_input_tokens if exc.usage else reservation.cached_input_tokens
+            ),
+            provider_request_id=exc.response_id,
+            success=False,
+            error_code="LLM_VALIDATION_ERROR",
+        )
+        await session.commit()
+        raise
     except ValidationError:
-        await cost_service.release_reservation(session, reservation)
+        # No reliable usage after request_started — keep budget held as unknown.
+        await cost_service.mark_outcome_unknown(
+            session,
+            reservation,
+            error_code="LLM_VALIDATION_ERROR",
+        )
         await session.commit()
         raise
     except Exception as exc:
@@ -214,6 +301,8 @@ async def call_llm_budgeted(
         lease_lost = True
 
     actual_cost = _decimal_cost(result.actual_cost_usd) or Decimal("0")
+    result_payload = _serialize_llm_result(result, operation_index=operation_index)
+
     if lease_lost:
         if actual_cost > Decimal("0"):
             await cost_service.commit_reservation(
@@ -225,12 +314,15 @@ async def call_llm_budgeted(
                 cached_input_tokens=result.usage.cached_input_tokens,
                 provider_request_id=result.response_id,
                 success=True,
+                result_json=result_payload,
             )
         else:
             await cost_service.mark_outcome_unknown(session, reservation)
         await session.commit()
         raise LeaseLostError(f"Lease lost after LLM call for job {job.id}")
 
+    # Persist validated structured output BEFORE returning to the handler so a
+    # crash before final artifact creation does not trigger another paid call.
     await cost_service.commit_reservation(
         session,
         reservation,
@@ -240,6 +332,7 @@ async def call_llm_budgeted(
         cached_input_tokens=result.usage.cached_input_tokens,
         provider_request_id=result.response_id,
         success=True,
+        result_json=result_payload,
     )
     await session.commit()
     return result

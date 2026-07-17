@@ -117,7 +117,16 @@ def _parse_qsl(query: str) -> list[tuple[str, str]]:
     return parse_qsl(query, keep_blank_values=True)
 
 
+def _default_port_for_scheme(scheme: str) -> int:
+    return 443 if scheme == "https" else 80
+
+
 def _split_host_port(netloc: str, scheme: str) -> tuple[str, int | None]:
+    """Return (host, port). Port is None only when omitted or equal to scheme default.
+
+    Non-default but allowed combinations (http:443, https:80) keep an explicit port
+    so normalization never silently changes the requested destination.
+    """
     if netloc.startswith("["):
         end = netloc.find("]")
         if end == -1:
@@ -135,10 +144,8 @@ def _split_host_port(netloc: str, scheme: str) -> tuple[str, int | None]:
         host = netloc
         port = None
 
-    if port is None:
-        port = 443 if scheme == "https" else 80
-
-    if port in ALLOWED_PORTS:
+    default_port = _default_port_for_scheme(scheme)
+    if port is None or port == default_port:
         return host, None
     return host, port
 
@@ -229,12 +236,16 @@ def _resolve_and_validate_ips(host: str) -> list[str]:
 
     seen: set[str] = set()
     ordered: list[str] = []
+    resolution_errors: list[str] = []
 
+    # A and AAAA lookups are independent: failure in one family must not
+    # block a valid answer from the other.
     for family in (socket.AF_INET, socket.AF_INET6):
         try:
             infos = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
         except socket.gaierror as exc:
-            raise UrlSafetyError("DNS_RESOLUTION_FAILED", f"DNS lookup failed for {host!r}") from exc
+            resolution_errors.append(f"{family.name}:{exc}")
+            continue
 
         for info in infos:
             sockaddr = info[4]
@@ -247,7 +258,11 @@ def _resolve_and_validate_ips(host: str) -> list[str]:
             ordered.append(str(addr))
 
     if not ordered:
-        raise UrlSafetyError("DNS_RESOLUTION_FAILED", f"No A/AAAA records for {host!r}")
+        detail = "; ".join(resolution_errors) if resolution_errors else "no records"
+        raise UrlSafetyError(
+            "DNS_RESOLUTION_FAILED",
+            f"No usable A/AAAA records for {host!r} ({detail})",
+        )
 
     return ordered
 

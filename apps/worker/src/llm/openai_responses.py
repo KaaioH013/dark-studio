@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from ..config import settings
 from .base import LLMResult, LLMUsage
+from .errors import BillableValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +106,11 @@ class OpenAILLMProvider:
         if not model:
             raise RuntimeError("OpenAI disabled: LLM_MODEL required")
 
+        # SDK retries disabled: this provider owns the single retry layer.
         self._client = client or AsyncOpenAI(
             api_key=api_key,
             timeout=settings.llm_timeout_s,
+            max_retries=0,
         )
         self._model = model
         self._max_retries = max_retries if max_retries is not None else settings.llm_max_retries
@@ -116,6 +119,7 @@ class OpenAILLMProvider:
             if retry_base_delay is not None
             else settings.llm_retry_base_delay_seconds
         )
+        self.http_call_count = 0
 
     def __repr__(self) -> str:
         return (
@@ -133,10 +137,12 @@ class OpenAILLMProvider:
         user_content: str,
         response_model: type[T],
         request_metadata: dict | None = None,
+        max_output_tokens: int | None = None,
     ) -> LLMResult[T]:
         metadata = dict(request_metadata or {})
         metadata.setdefault("prompt_name", prompt_name)
         metadata.setdefault("prompt_version", prompt_version)
+        output_cap = max_output_tokens or settings.llm_max_output_tokens
 
         last_error: Exception | None = None
         total_attempts = self._max_retries + 1
@@ -146,6 +152,7 @@ class OpenAILLMProvider:
                     system_instructions=system_instructions,
                     user_content=user_content,
                     response_model=response_model,
+                    max_output_tokens=output_cap,
                 )
                 if _is_refusal(response):
                     raise ValueError("OpenAI response was incomplete or refused")
@@ -154,6 +161,7 @@ class OpenAILLMProvider:
                 response_id = _extract_response_id(response)
                 metadata["provider_request_id"] = response_id
                 metadata["attempt"] = attempt + 1
+                metadata["http_calls"] = self.http_call_count
                 return LLMResult(
                     data=data,
                     usage=usage,
@@ -164,6 +172,8 @@ class OpenAILLMProvider:
                     response_id=response_id,
                     request_metadata=metadata,
                 )
+            except BillableValidationError:
+                raise
             except ValidationError:
                 raise
             except ValueError:
@@ -192,32 +202,50 @@ class OpenAILLMProvider:
         system_instructions: str,
         user_content: str,
         response_model: type[T],
+        max_output_tokens: int,
     ) -> tuple[Any, T]:
         input_messages = [
             {"role": "system", "content": system_instructions},
             {"role": "user", "content": user_content},
         ]
-        request_kwargs = {
+        request_kwargs: dict[str, Any] = {
             "model": self._model,
             "input": input_messages,
             "temperature": settings.llm_temperature,
+            "max_output_tokens": max_output_tokens,
         }
+
+        self.http_call_count += 1
 
         if hasattr(self._client.responses, "parse"):
             response = await self._client.responses.parse(
                 **request_kwargs,
                 text_format=response_model,
             )
+            usage = _extract_usage(response)
+            response_id = _extract_response_id(response)
+            cost = _estimate_cost_usd(usage)
             parsed = getattr(response, "output_parsed", None)
             if parsed is None:
-                raise ValidationError.from_exception_data(
-                    title=response_model.__name__,
-                    line_errors=[],
+                raise BillableValidationError(
+                    "OpenAI response missing output_parsed",
+                    usage=usage,
+                    response_id=response_id,
+                    actual_cost_usd=cost,
                 )
-            if not isinstance(parsed, response_model):
-                data = response_model.model_validate(parsed)
-            else:
-                data = parsed
+            try:
+                if not isinstance(parsed, response_model):
+                    data = response_model.model_validate(parsed)
+                else:
+                    data = parsed
+            except ValidationError as exc:
+                raise BillableValidationError(
+                    "OpenAI structured output failed validation",
+                    cause=exc,
+                    usage=usage,
+                    response_id=response_id,
+                    actual_cost_usd=cost,
+                ) from exc
             return response, data
 
         schema = _prepare_openai_schema(response_model)
@@ -233,8 +261,25 @@ class OpenAILLMProvider:
             },
         )
 
+        usage = _extract_usage(response)
+        response_id = _extract_response_id(response)
+        cost = _estimate_cost_usd(usage)
         output_text = getattr(response, "output_text", None)
         if not output_text:
-            raise ValueError("OpenAI response contained no output_text")
-        data = response_model.model_validate_json(output_text)
+            raise BillableValidationError(
+                "OpenAI response contained no output_text",
+                usage=usage,
+                response_id=response_id,
+                actual_cost_usd=cost,
+            )
+        try:
+            data = response_model.model_validate_json(output_text)
+        except ValidationError as exc:
+            raise BillableValidationError(
+                "OpenAI JSON output failed validation",
+                cause=exc,
+                usage=usage,
+                response_id=response_id,
+                actual_cost_usd=cost,
+            ) from exc
         return response, data

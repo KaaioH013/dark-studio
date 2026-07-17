@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     llm_timeout_s: float = 60
     llm_max_retries: int = 2
     llm_retry_base_delay_seconds: float = 1.0
+    llm_max_output_tokens: int = 4096
+    llm_max_output_tokens_extract: int = 4096
+    llm_max_output_tokens_consolidate: int = 4096
+    llm_max_output_tokens_script: int = 6144
+    llm_max_output_tokens_section: int = 2048
 
     # Pricing aliases used by OpenAI provider / cost recording
     llm_input_price_per_million: float = 0.15

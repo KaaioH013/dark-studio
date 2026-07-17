@@ -6,8 +6,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from sqlalchemy import func, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import settings
 from ..models.cost_event import CostEvent
@@ -51,6 +51,13 @@ class BudgetExceededError(Exception):
         super().__init__(message)
 
 
+def estimate_tokens(text: str) -> int:
+    """Conservative deterministic token estimate (~3 chars/token, rounded up)."""
+    if not text:
+        return 0
+    return (len(text) + 2) // 3
+
+
 def estimate_cost_usd(
     *,
     input_tokens: int,
@@ -73,6 +80,17 @@ def estimate_cost_usd(
         Decimal(output_tokens) / Decimal(1_000_000) * out_price
     )
     return cost.quantize(_SIX_PLACES)
+
+
+def max_output_tokens_for_operation(operation: str) -> int:
+    """Return the worst-case output token budget allowed for *operation*."""
+    overrides = {
+        "extract_claims_from_source": settings.llm_max_output_tokens_extract,
+        "consolidate_research_pack": settings.llm_max_output_tokens_consolidate,
+        "generate_script": settings.llm_max_output_tokens_script,
+        "regenerate_section": settings.llm_max_output_tokens_section,
+    }
+    return int(overrides.get(operation, settings.llm_max_output_tokens))
 
 
 async def get_budget_usage(session: AsyncSession, project: Project) -> Decimal:
@@ -142,39 +160,66 @@ async def reserve_budget(
     related_type: str | None = None,
     related_id: str | None = None,
 ) -> CostEvent:
-    """Reserve budget before an external paid call."""
-    estimated = _to_decimal(estimated_cost)
-    await assert_can_reserve(session, project, estimated)
+    """Reserve budget before an external paid call.
 
+    Recovery, usage check and insert run under the same ``BEGIN IMMEDIATE``
+    transaction on a dedicated session bound to the same engine, so concurrent
+    reservations cannot oversubscribe the project budget.
+    """
+    estimated = _to_decimal(estimated_cost)
     if pricing_snapshot_json is None:
         pricing_snapshot_json = {
             "input_price_per_1m": str(settings.default_input_token_price_per_1m),
             "output_price_per_1m": str(settings.default_output_token_price_per_1m),
         }
 
-    event = CostEvent(
-        id=str(uuid.uuid4()),
-        project_id=project.id,
-        job_id=job_id,
-        provider=provider,
-        model=model,
-        operation=operation,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cached_input_tokens=cached_input_tokens,
-        estimated_cost_usd=estimated,
-        actual_cost_usd=None,
-        pricing_snapshot_json=pricing_snapshot_json,
-        attempt=attempt,
-        success=False,
-        reservation_status="reserved",
-        expires_at=_now() + timedelta(seconds=settings.reservation_ttl_seconds),
-        related_type=related_type,
-        related_id=related_id,
-    )
-    session.add(event)
-    await session.flush()
-    return event
+    connection = await session.connection()
+    async_engine = connection.engine
+    exclusive_factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    event_id = str(uuid.uuid4())
+
+    async with exclusive_factory() as exclusive:
+        if async_engine.dialect.name == "sqlite":
+            await exclusive.execute(text("BEGIN IMMEDIATE"))
+        try:
+            project_row = await exclusive.get(Project, project.id)
+            if project_row is None:
+                raise BudgetExceededError("Project not found for budget reservation")
+
+            await recover_abandoned_reservations(exclusive)
+            await assert_can_reserve(exclusive, project_row, estimated)
+
+            event = CostEvent(
+                id=event_id,
+                project_id=project.id,
+                job_id=job_id,
+                provider=provider,
+                model=model,
+                operation=operation,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                estimated_cost_usd=estimated,
+                actual_cost_usd=None,
+                pricing_snapshot_json=pricing_snapshot_json,
+                attempt=attempt,
+                success=False,
+                reservation_status="reserved",
+                expires_at=_now() + timedelta(seconds=settings.reservation_ttl_seconds),
+                related_type=related_type,
+                related_id=related_id,
+            )
+            exclusive.add(event)
+            await exclusive.commit()
+        except Exception:
+            await exclusive.rollback()
+            raise
+
+    # Load into the caller's session identity map.
+    loaded = await session.get(CostEvent, event_id)
+    if loaded is None:
+        raise RuntimeError(f"Reserved CostEvent {event_id} not visible in caller session")
+    return loaded
 
 
 async def mark_request_started(session: AsyncSession, event: CostEvent) -> CostEvent:
@@ -198,6 +243,7 @@ async def commit_reservation(
     provider_request_id: str | None = None,
     success: bool = True,
     error_code: str | None = None,
+    result_json: dict | None = None,
 ) -> CostEvent:
     """Finalize a reservation with actual usage (success or billable failure)."""
     if event.reservation_status not in _ACTIVE_RESERVATION_STATUSES:
@@ -216,6 +262,8 @@ async def commit_reservation(
         event.cached_input_tokens = cached_input_tokens
     if provider_request_id is not None:
         event.provider_request_id = provider_request_id
+    if result_json is not None:
+        event.result_json = result_json
 
     await session.flush()
     return event
@@ -248,6 +296,42 @@ async def mark_outcome_unknown(
     event.expires_at = None
     await session.flush()
     return event
+
+
+async def find_completed_llm_result(
+    session: AsyncSession,
+    *,
+    job_id: str,
+    operation: str,
+    related_type: str | None,
+    related_id: str | None,
+    operation_index: int | None = None,
+) -> CostEvent | None:
+    """Return a committed CostEvent that already holds a durable LLM result."""
+    stmt = select(CostEvent).where(
+        CostEvent.job_id == job_id,
+        CostEvent.operation == operation,
+        CostEvent.reservation_status == "committed",
+        CostEvent.success.is_(True),
+        CostEvent.result_json.is_not(None),
+    )
+    if related_type is None:
+        stmt = stmt.where(CostEvent.related_type.is_(None))
+    else:
+        stmt = stmt.where(CostEvent.related_type == related_type)
+    if related_id is None:
+        stmt = stmt.where(CostEvent.related_id.is_(None))
+    else:
+        stmt = stmt.where(CostEvent.related_id == related_id)
+
+    result = await session.execute(stmt.order_by(CostEvent.created_at.desc()))
+    for event in result.scalars():
+        payload = event.result_json or {}
+        if operation_index is not None:
+            if payload.get("operation_index") != operation_index:
+                continue
+        return event
+    return None
 
 
 async def recover_abandoned_reservations(session: AsyncSession) -> int:

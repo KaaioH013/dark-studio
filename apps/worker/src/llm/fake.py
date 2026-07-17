@@ -185,8 +185,11 @@ class FakeLLMProvider:
         user_content: str,
         response_model: type[T],
         request_metadata: dict | None = None,
+        max_output_tokens: int | None = None,
     ) -> LLMResult[T]:
         metadata = dict(request_metadata or {})
+        if max_output_tokens is not None:
+            metadata.setdefault("max_output_tokens", max_output_tokens)
         metadata.setdefault("prompt_name", prompt_name)
         metadata.setdefault("prompt_version", prompt_version)
 
