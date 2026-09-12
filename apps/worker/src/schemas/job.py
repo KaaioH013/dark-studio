@@ -6,6 +6,7 @@ class JobCreate(BaseModel):
     idempotency_key: str | None = None
     correlation_id: str | None = None
     input_json: dict | None = None
+    job_type: str | None = None
 
 
 class JobRead(BaseModel):

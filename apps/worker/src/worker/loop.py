@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..database import get_engine, get_session_factory
 from ..services import job_service
-from .handlers import handle_test_job
+from .handlers import handle_test_job, handle_render_video
 
 logger = logging.getLogger(__name__)
 HEARTBEAT_FILE = "/tmp/dark-studio-worker-heartbeat"
@@ -73,6 +73,8 @@ async def run_worker():
             async with session_factory() as session:
                 if job.job_type == "test_job":
                     await handle_test_job(session, job)
+                elif job.job_type == "render_video":
+                    await handle_render_video(session, job)
                 else:
                     await job_service.fail_job(
                         session, job.id, 999,

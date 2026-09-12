@@ -29,8 +29,8 @@ async def create_job(
     idempotency_key: str | None = None,
     correlation_id: str | None = None,
     input_json: dict | None = None,
+    job_type: str = "test_job",
 ) -> tuple[Job, bool]:
-    job_type = "test_job"
 
     if idempotency_key is None:
         idempotency_key = _generate_idempotency_key(project_id, job_type, input_json)
