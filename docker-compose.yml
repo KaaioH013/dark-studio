@@ -45,6 +45,9 @@ services:
       - WORKER_POLL_INTERVAL=5
       - WORKER_LEASE_SECONDS=300
       - WORKER_MAX_ATTEMPTS=3
+      - MOTION_ROOT=${MOTION_ROOT:-/app/motion-ads}
+      - RENDER_OUT_DIR=${RENDER_OUT_DIR:-/app/storage/renders}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

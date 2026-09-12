@@ -28,6 +28,7 @@ async def create_job(
             idempotency_key=body.idempotency_key,
             correlation_id=body.correlation_id,
             input_json=body.input_json,
+            job_type=body.job_type or "test_job",
         )
     except IntegrityError:
         await session.rollback()
